@@ -2,10 +2,15 @@ import { makeTownsBot } from "@towns-protocol/bot";
 import { Hono } from "hono";
 import { logger } from "hono/logger";
 import commands from "./commands";
-import OpenAI from "openai";
 import { contextMap, addContext } from "./contextCache";
-
-const client = new OpenAI();
+import {
+  getOpenAIClient,
+  setChannelAPIKey,
+  removeChannelAPIKey,
+  isValidAPIKeyFormat,
+  hasCustomKey,
+  getMaskedKey,
+} from "./apiKeyManager";
 
 const bot = await makeTownsBot(
   process.env.APP_PRIVATE_DATA!,
@@ -20,11 +25,15 @@ bot.onSlashCommand("help", async (handler, { channelId }) => {
     channelId,
     "**Available Commands:**\n\n" +
       "• `/help` - Show this help message\n" +
-      "• `/time` - Get the current time\n\n" +
-      "• `/chatgpt` - Chat with ChatGPT 5\n\n" +
+      "• `/time` - Get the current time\n" +
+      "• `/chatgpt` - Chat with ChatGPT 5 using web search\n\n" +
+      "**API Key Management:**\n\n" +
+      "• `/set_openai_key <key>` - Set a custom OpenAI API key for this channel\n" +
+      "• `/clear_openai_key` - Remove custom key and use default\n" +
+      "• `/show_openai_key` - Check if this channel has a custom key\n\n" +
       "**Message Triggers:**\n\n" +
       "• Mention me - I'll respond\n" +
-      "• React with 👋 - I'll wave back" +
+      "• React with 👋 - I'll wave back\n" +
       '• Say "hello" - I\'ll greet you back\n' +
       '• Say "ping" - I\'ll show latency\n' +
       '• Say "react" - I\'ll add a reaction\n'
@@ -39,29 +48,113 @@ bot.onSlashCommand(
       `${input}, eventId: ${eventId}, threadId: ${threadId}, replyId: ${replyId}`
     );
 
+    // Check if API key is available (default or custom)
+    if (!process.env.OPENAI_API_KEY && !hasCustomKey(channelId)) {
+      await handler.sendMessage(
+        channelId,
+        "❌ No OpenAI API key configured. Please set one using `/set_openai_key <your-api-key>` or configure OPENAI_API_KEY in environment variables."
+      );
+      return;
+    }
+
     // Store the input message in context map for potential follow-up replies
     addContext(eventId, input);
 
-    const response = await client.responses.create({
-      model: "gpt-5",
-      tools: [{ type: "web_search_preview_2025_03_11" }],
-      input: input,
-    });
+    try {
+      const response = await getOpenAIClient(channelId).responses.create({
+        model: "gpt-5",
+        tools: [{ type: "web_search_preview_2025_03_11" }],
+        input: input,
+      });
 
-    console.log(response.output_text);
-    const sentMessage = await handler.sendMessage(
-      channelId,
-      response.output_text
-    );
+      console.log(response.output_text);
+      const sentMessage = await handler.sendMessage(
+        channelId,
+        response.output_text
+      );
 
-    // Store the bot's response eventId so replies to the bot's message can find context
-    addContext(sentMessage.eventId, input);
+      // Store the bot's response eventId so replies to the bot's message can find context
+      addContext(sentMessage.eventId, input);
+    } catch (error: any) {
+      console.error("OpenAI API error:", error);
+      if (error?.status === 401) {
+        await handler.sendMessage(
+          channelId,
+          "❌ Invalid OpenAI API key. Please update it using `/set_openai_key <your-api-key>`"
+        );
+      } else {
+        await handler.sendMessage(
+          channelId,
+          `❌ Error calling OpenAI API: ${error?.message || "Unknown error"}`
+        );
+      }
+    }
   }
 );
 
 bot.onSlashCommand("time", async (handler, { channelId }) => {
   const currentTime = new Date().toLocaleString();
   await handler.sendMessage(channelId, `Current time: ${currentTime} ⏰`);
+});
+
+bot.onSlashCommand("set_openai_key", async (handler, { args, channelId }) => {
+  const apiKey = args[0];
+
+  if (!apiKey) {
+    await handler.sendMessage(
+      channelId,
+      "Usage: `/set_openai_key <your-api-key>`"
+    );
+    return;
+  }
+
+  if (!isValidAPIKeyFormat(apiKey)) {
+    await handler.sendMessage(
+      channelId,
+      "❌ Invalid API key format. Keys should start with 'sk-'."
+    );
+    return;
+  }
+
+  setChannelAPIKey(channelId, apiKey);
+  const masked = getMaskedKey(apiKey);
+  await handler.sendMessage(
+    channelId,
+    `✅ Custom OpenAI API key set for this channel: ${masked}`
+  );
+});
+
+bot.onSlashCommand(
+  "clear_openai_key",
+  async (handler, { channelId }) => {
+    const existed = removeChannelAPIKey(channelId);
+
+    if (existed) {
+      await handler.sendMessage(
+        channelId,
+        "✅ Removed custom API key. Now using default key."
+      );
+    } else {
+      await handler.sendMessage(
+        channelId,
+        "ℹ️ No custom API key was set for this channel."
+      );
+    }
+  }
+);
+
+bot.onSlashCommand("show_openai_key", async (handler, { channelId }) => {
+  if (hasCustomKey(channelId)) {
+    await handler.sendMessage(
+      channelId,
+      "✅ This channel has a custom OpenAI API key configured."
+    );
+  } else {
+    await handler.sendMessage(
+      channelId,
+      "ℹ️ This channel is using the default OpenAI API key."
+    );
+  }
 });
 
 bot.onMessage(
@@ -80,24 +173,48 @@ bot.onMessage(
         const compoundContext = `Previous: ${originalMessage}\n\nReply: ${message}`;
         console.log(`Using compound context for replyId ${replyId}`);
 
-        // Call GPT-5 with web search and compound context
-        const response = await client.responses.create({
-          model: "gpt-5",
-          tools: [{ type: "web_search_preview_2025_03_11" }],
-          input: compoundContext,
-        });
+        // Check if API key is available
+        if (!process.env.OPENAI_API_KEY && !hasCustomKey(channelId)) {
+          await handler.sendMessage(
+            channelId,
+            "❌ No OpenAI API key configured. Please set one using `/set_openai_key <your-api-key>`"
+          );
+          return;
+        }
 
-        const sentMessage = await handler.sendMessage(
-          channelId,
-          response.output_text
-        );
+        try {
+          // Call GPT-5 with web search and compound context
+          const response = await getOpenAIClient(channelId).responses.create({
+            model: "gpt-5",
+            tools: [{ type: "web_search_preview_2025_03_11" }],
+            input: compoundContext,
+          });
 
-        // Store bot's response eventId with the compound context
-        // This allows replies to continue building conversation history
-        addContext(sentMessage.eventId, compoundContext);
+          const sentMessage = await handler.sendMessage(
+            channelId,
+            response.output_text
+          );
 
-        // Also store the user's current message for reference
-        addContext(eventId, message);
+          // Store bot's response eventId with the compound context
+          // This allows replies to continue building conversation history
+          addContext(sentMessage.eventId, compoundContext);
+
+          // Also store the user's current message for reference
+          addContext(eventId, message);
+        } catch (error: any) {
+          console.error("OpenAI API error:", error);
+          if (error?.status === 401) {
+            await handler.sendMessage(
+              channelId,
+              "❌ Invalid OpenAI API key. Please update it using `/set_openai_key <your-api-key>`"
+            );
+          } else {
+            await handler.sendMessage(
+              channelId,
+              `❌ Error calling OpenAI API: ${error?.message || "Unknown error"}`
+            );
+          }
+        }
 
         return;
       }
