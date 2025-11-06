@@ -18,6 +18,7 @@
     "@towns-protocol/proto": "^0.0.399",
     "@towns-protocol/web3": "^0.0.399",
     "hono": "^4.7.11",
+    "openai": "^4.89.0",
     "viem": "^2.29.3"
   },
   "devDependencies": {
