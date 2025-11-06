@@ -3,24 +3,9 @@ import { Hono } from "hono";
 import { logger } from "hono/logger";
 import commands from "./commands";
 import OpenAI from "openai";
+import { contextMap, addContext } from "./contextCache";
 
 const client = new OpenAI();
-
-// Context storage for threaded conversations
-const MAX_CONTEXT_ENTRIES = 10000;
-const contextMap = new Map<string, string>();
-
-// Helper function to add context with memory limits
-function addContext(eventId: string, message: string) {
-  // If we're at the limit, remove the oldest entry (first entry in the map)
-  if (contextMap.size >= MAX_CONTEXT_ENTRIES) {
-    const firstKey = contextMap.keys().next().value;
-    if (firstKey) {
-      contextMap.delete(firstKey);
-    }
-  }
-  contextMap.set(eventId, message);
-}
 
 const bot = await makeTownsBot(
   process.env.APP_PRIVATE_DATA!,
